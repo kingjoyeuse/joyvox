@@ -396,6 +396,40 @@ raise SystemExit(result)
         self.assertEqual(before, after)
         self.assertEqual({p.name for p in self.folder.iterdir()}, {"settings.cfg"})
 
+    def test_windows_vk_resolves_letter_and_digit_bindings_under_ctrl_and_shift(self):
+        fake = fake_pynput()
+        events = queue.Queue()
+        with patch.dict(sys.modules, {"pynput": fake}), patch("joyvox.os.name", "nt"):
+            hooks = joyvox.InputHooks(dict(self.config, STT_LISTEN="v", STT_KEY="1"), events)
+            hooks._key(SimpleNamespace(vk=0x56, char="\x16"), True)
+            hooks._key(SimpleNamespace(vk=0x56, char=None), False)
+            hooks._key(SimpleNamespace(vk=0x31, char="!"), True)
+            hooks._key(SimpleNamespace(vk=0x31, char="1"), False)
+        self.assertEqual([events.get_nowait() for _ in range(events.qsize())], [
+            ("input", "v", True), ("input", "v", False),
+            ("input", "1", True), ("input", "1", False),
+        ])
+
+    def test_capture_open_failure_surfaces_specific_audio_error(self):
+        app = joyvox.JoyVox(dict(self.config), {})
+        self.addCleanup(app.close)
+
+        class FailingCapture:
+            def __init__(self, **kwargs):
+                self.on_error = kwargs["on_error"]
+
+            def open(self):
+                self.on_error("Could not start microphone capture: Selected microphone is unavailable: Headset.")
+                return False
+
+            def close(self):
+                pass
+
+        with patch.object(app, "_model_worker", lambda: None), \
+             patch("joyvox_audio.AudioCapture", FailingCapture):
+            with self.assertRaisesRegex(RuntimeError, "Selected microphone is unavailable: Headset"):
+                app.run()
+
 
 if __name__ == "__main__":
     unittest.main()

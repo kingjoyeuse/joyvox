@@ -253,3 +253,50 @@ func TestActivityFollowsBottomAndPreservesScrolledPosition(t *testing.T) {
 		t.Fatal("activity did not follow the bottom after scrolling back down")
 	}
 }
+
+func TestCompleteBindCaptureRejectsDuplicatesAndSavesValidKey(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	hr, _, _ := ole32.NewProc("CoInitializeEx").Call(0, 2)
+	if hrOK(hr) {
+		defer ole32.NewProc("CoUninitialize").Call()
+	}
+	if _, err := syscall.LoadDLL("Msftedit.dll"); err != nil {
+		t.Fatal(err)
+	}
+	previous := app
+	defer func() { app = previous }()
+	app = AppState{dpi: 96, controls: map[int]uintptr{}, labels: map[string]uintptr{}, deps: map[string]string{}, jobs: map[string]*Job{}}
+	app.instance, _, _ = kernel32.NewProc("GetModuleHandleW").Call(0)
+	setFonts()
+	defer func() {
+		for _, f := range []uintptr{app.font, app.titleFont, app.logFont, app.smallFont, app.smallItalicFont} {
+			gdi32.NewProc("DeleteObject").Call(f)
+		}
+	}()
+	parent, destroy := testParent(t, 920, 870)
+	defer destroy()
+	app.window = parent
+	createMainControls()
+	app.config = parseConfig(nil, filepath.Join(t.TempDir(), "joyvox_config.cfg"), true)
+	setRun("Stopped · ready to start JoyVox", false)
+
+	beginBindCapture(idBindTalk)
+	completeBindCapture("j")
+	if app.config.Values["STT_LISTEN"] != "mouse4" {
+		t.Fatalf("duplicate key overwrote STT_LISTEN: %q", app.config.Values["STT_LISTEN"])
+	}
+	if app.capturingBind != 0 || !app.runError {
+		t.Fatalf("expected capture reset and error state, got capturing=%d runError=%v", app.capturingBind, app.runError)
+	}
+
+	setRun("Stopped · ready to start JoyVox", false)
+	beginBindCapture(idBindTalk)
+	completeBindCapture("f8")
+	if app.config.Values["STT_LISTEN"] != "f8" {
+		t.Fatalf("valid key was not saved: %q", app.config.Values["STT_LISTEN"])
+	}
+	if app.runError || getText(app.controls[idRun]) != "Stopped · ready to start JoyVox" {
+		t.Fatalf("previous status not restored: err=%v status=%q", app.runError, getText(app.controls[idRun]))
+	}
+}

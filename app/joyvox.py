@@ -94,8 +94,12 @@ class InputHooks:
                           mouse.Listener(on_click=self._mouse)]
 
     def _key(self, key, pressed):
-        char = getattr(key, "char", None)
-        name = normalize_key(char if char else str(key))
+        vk = getattr(key, "vk", None) if os.name == "nt" else None
+        if isinstance(vk, int) and (0x41 <= vk <= 0x5A or 0x30 <= vk <= 0x39):
+            name = chr(vk).lower()
+        else:
+            char = getattr(key, "char", None)
+            name = normalize_key(char if char else str(key))
         if name not in self.bindings and name.endswith(("_l", "_r")):
             name = name[:-2]
         self._event(name, pressed)
@@ -337,6 +341,16 @@ class JoyVox:
             on_error=lambda message: self.events.put(("error", message)), log=log,
         )
         if not self.capture.open():
+            details = []
+            while True:
+                try:
+                    kind, *data = self.events.get_nowait()
+                except queue.Empty:
+                    break
+                if kind == "error" and data:
+                    details.append(str(data[0]))
+            if details:
+                raise RuntimeError(" ".join(details))
             raise RuntimeError("Could not open the microphone. Refresh the microphone selector in joyvox.exe and choose an input device.")
         self.sounds = SoundEffects(self.config)
         self.hooks = InputHooks(self.config, self.events)

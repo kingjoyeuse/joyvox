@@ -118,6 +118,28 @@ type WndClass struct {
 	IconSmall                          uintptr
 }
 type MinMax struct{ Reserved, MaxSize, MaxPosition, MinTrack, MaxTrack Point }
+type MonitorInfo struct {
+	Size    uint32
+	Monitor Rect
+	Work    Rect
+	Flags   uint32
+}
+
+func workAreaFor(hwnd uintptr) Rect {
+	var work Rect
+	if hwnd != 0 {
+		mon, _, _ := user32.NewProc("MonitorFromWindow").Call(hwnd, 2) // MONITOR_DEFAULTTONEAREST
+		if mon != 0 {
+			info := MonitorInfo{Size: uint32(unsafe.Sizeof(MonitorInfo{}))}
+			ok, _, _ := user32.NewProc("GetMonitorInfoW").Call(mon, uintptr(unsafe.Pointer(&info)))
+			if ok != 0 {
+				return info.Work
+			}
+		}
+	}
+	user32.NewProc("SystemParametersInfoW").Call(0x30, 0, uintptr(unsafe.Pointer(&work)), 0)
+	return work
+}
 type NMHDR struct {
 	Hwnd, ID uintptr
 	Code     int32

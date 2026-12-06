@@ -117,14 +117,8 @@ func saveEditor() {
 	if !strings.EqualFold(exe, oldExe) && exe != "" && s.Config.Values["STT_OUTPUT_PATH"] == app.config.Values["STT_OUTPUT_PATH"] {
 		s.Config.Values["STT_OUTPUT_PATH"] = defaultOutput(exe)
 	}
-	for _, key := range []string{"STT_EXEC_FILE", "STT_OUTPUT_FILE"} {
-		if !cfgFilename.MatchString(s.Config.Values[key]) {
-			messageBox(app.editor, key+" must be a plain filename ending in .cfg, without folders or spaces.", "Configuration", 0x30)
-			return
-		}
-	}
-	if strings.EqualFold(s.Config.Values["STT_EXEC_FILE"], s.Config.Values["STT_OUTPUT_FILE"]) {
-		messageBox(app.editor, "Game bindings and chat output must use different .cfg filenames.", "Configuration", 0x30)
+	if err := validateConfigValues(s.Config.Values); err != nil {
+		messageBox(app.editor, err.Error(), "Configuration", 0x30)
 		return
 	}
 	if exe != "" {
@@ -220,7 +214,9 @@ func editorProc(hwnd uintptr, msg uint32, wparam, lparam uintptr) uintptr {
 		return 0
 	case 0x24:
 		m := (*MinMax)(unsafe.Pointer(lparam))
-		m.MinTrack = Point{int32(sc(760)), int32(sc(560))}
+		work := workAreaFor(hwnd)
+		minW, minH := clampMinTrack(sc(760), sc(560), int(work.Right-work.Left), int(work.Bottom-work.Top), sc(20))
+		m.MinTrack = Point{int32(minW), int32(minH)}
 		return 0
 	case 0x4e:
 		n := (*NMHDR)(unsafe.Pointer(lparam))

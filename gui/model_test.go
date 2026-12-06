@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -238,5 +239,106 @@ func TestFiveBindColumnsFitMinimumAndWideWindows(t *testing.T) {
 				t.Fatal("wrong gap")
 			}
 		}
+	}
+}
+
+func TestVkToBindingAndValidation(t *testing.T) {
+	for vk, want := range map[int]string{
+		0x56: "v", 0x31: "1", 0x74: "f5", 0x87: "f24",
+		0x10: "shift", 0xA0: "shift", 0x11: "ctrl", 0xA3: "ctrl",
+		0x12: "alt", 0xA4: "alt", 0x13: "pause", 0x14: "caps_lock",
+		0x21: "page_up", 0x22: "page_down", 0x2C: "print_screen", 0x2D: "insert", 0x2E: "delete",
+	} {
+		if got := vkToBinding(vk); got != want {
+			t.Errorf("vk 0x%X: got %q, want %q", vk, got, want)
+		}
+		if strings.Contains(want, "+") {
+			t.Errorf("unexpected modifier combo in %q", want)
+		}
+	}
+	cfg := parseConfig(nil, "", true)
+	if err := validateConfigValues(cfg.Values); err != nil {
+		t.Fatalf("default config rejected: %v", err)
+	}
+	if conflict := findBindingConflict(cfg.Values, "STT_LISTEN", "j"); conflict != "STT_KEY" {
+		t.Fatalf("expected conflict with STT_KEY, got %q", conflict)
+	}
+	cfg.Values["STT_LISTEN"] = "ctrl_l"
+	if conflict := findBindingConflict(cfg.Values, "STT_KEY", "ctrl_r"); conflict != "STT_LISTEN" {
+		t.Fatalf("expected modifier conflict with STT_LISTEN, got %q", conflict)
+	}
+	cfg = parseConfig(nil, "", true)
+	for _, mutate := range []func(map[string]string){
+		func(v map[string]string) { v["STT_LISTEN"] = "ctrl+f5" },
+		func(v map[string]string) { v["STT_LISTEN"] = "" },
+		func(v map[string]string) { v["STT_KEY"] = "mouse4" },
+		func(v map[string]string) { v["STT_EXEC_FILE"] = "bad name.cfg" },
+		func(v map[string]string) { v["STT_OUTPUT_FILE"] = v["STT_EXEC_FILE"] },
+		func(v map[string]string) { v["STT_QUEUE_SIZE"] = "1.5" },
+		func(v map[string]string) { v["STT_CPU_THREADS"] = "0" },
+		func(v map[string]string) { v["STT_MIN_AUDIO_LENGTH"] = "NaN" },
+		func(v map[string]string) { v["STT_WHISPER_DEVICE"] = "tpu" },
+	} {
+		bad := cfg.Copy()
+		mutate(bad.Values)
+		if err := validateConfigValues(bad.Values); err == nil {
+			t.Fatalf("expected validation error for mutated config: %+v", bad.Values)
+		}
+	}
+}
+
+func TestClampMinTrackFitsHighDPIScreens(t *testing.T) {
+	w, h := clampMinTrack(830, 800, 1920, 1040, 20)
+	if w != 830 || h != 800 {
+		t.Fatalf("1080p@100%% clamped unexpectedly: %dx%d", w, h)
+	}
+	w, h = clampMinTrack(1245, 1200, 1920, 1020, 30)
+	if w != 1245 || h != 990 {
+		t.Fatalf("1080p@150%% height not clamped to work area: %dx%d", w, h)
+	}
+	w, h = clampMinTrack(830, 800, 1366, 728, 20)
+	if w != 830 || h != 708 {
+		t.Fatalf("768p height not clamped to work area: %dx%d", w, h)
+	}
+}
+
+func TestEventQueueBoundsRoutineLogsAndPreservesImportantEvents(t *testing.T) {
+	var q EventQueue
+	if !q.Push(Event{kind: "backend", text: "[+ 1.0s] READY — large-v3-turbo / cuda / float16"}) {
+		t.Fatal("first push should report wasEmpty=true")
+	}
+	for i := 0; i < 5000; i++ {
+		if q.Push(Event{kind: "install", text: fmt.Sprintf("Downloading chunk %d", i)}) {
+			t.Fatalf("subsequent push %d should report wasEmpty=false", i)
+		}
+	}
+	q.Push(Event{kind: "backend", text: "ERROR: failed"})
+	q.Push(Event{kind: "install", done: true})
+
+	var got []Event
+	for {
+		e, ok := q.Pop()
+		if !ok {
+			break
+		}
+		got = append(got, e)
+	}
+	if len(got) > maxQueuedLogEvents {
+		t.Fatalf("queue exceeded cap: %d", len(got))
+	}
+	var sawReady, sawError, sawDone bool
+	for _, e := range got {
+		if strings.Contains(e.text, "] READY") {
+			sawReady = true
+		}
+		if strings.Contains(e.text, "ERROR:") {
+			sawError = true
+		}
+		if e.done {
+			sawDone = true
+		}
+	}
+	if !sawReady || !sawError || !sawDone {
+		t.Fatalf("lost important events under load: ready=%v error=%v done=%v", sawReady, sawError, sawDone)
 	}
 }

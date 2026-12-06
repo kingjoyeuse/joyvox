@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -506,4 +508,170 @@ func readyModel(line string) string {
 		return ""
 	}
 	return strings.TrimSpace(fields[0])
+}
+
+var specialKeys = func() map[string]bool {
+	m := map[string]bool{
+		"space": true, "tab": true, "enter": true, "esc": true,
+		"shift": true, "shift_l": true, "shift_r": true,
+		"ctrl": true, "ctrl_l": true, "ctrl_r": true,
+		"alt": true, "alt_l": true, "alt_r": true, "alt_gr": true,
+		"backspace": true, "delete": true, "insert": true, "home": true, "end": true,
+		"page_up": true, "page_down": true, "up": true, "down": true, "left": true, "right": true,
+		"caps_lock": true, "num_lock": true, "scroll_lock": true, "pause": true, "print_screen": true,
+	}
+	for i := 1; i <= 24; i++ {
+		m[fmt.Sprintf("f%d", i)] = true
+	}
+	return m
+}()
+
+var keyAliases = map[string]string{
+	"escape":     "esc",
+	"return":     "enter",
+	"control":    "ctrl",
+	"pgup":       "page_up",
+	"pgdn":       "page_down",
+	"del":        "delete",
+	"ins":        "insert",
+	"capslock":   "caps_lock",
+	"numlock":    "num_lock",
+	"scrolllock": "scroll_lock",
+}
+
+func normalizeBindingKey(value string) string {
+	value = strings.ToLower(strings.TrimSpace(value))
+	value = strings.TrimPrefix(value, "key.")
+	if mapped, ok := keyAliases[value]; ok {
+		return mapped
+	}
+	return value
+}
+
+func validBinding(value string) bool {
+	value = normalizeBindingKey(value)
+	if value == "" || specialKeys[value] {
+		return true
+	}
+	if len(value) == 1 && ((value[0] >= 'a' && value[0] <= 'z') || (value[0] >= '0' && value[0] <= '9')) {
+		return true
+	}
+	return len(value) == 6 && strings.HasPrefix(value, "mouse") && value[5] >= '1' && value[5] <= '5'
+}
+
+func canonicalGameKey(value string) string {
+	value = normalizeBindingKey(value)
+	value = strings.TrimSuffix(value, "_l")
+	value = strings.TrimSuffix(value, "_r")
+	return value
+}
+
+// Map Windows virtual-key codes to single-key tokens accepted by joyvox_core.py.
+func vkToBinding(vk int) string {
+	switch {
+	case vk >= 0x41 && vk <= 0x5A:
+		return strings.ToLower(string(rune(vk)))
+	case vk >= 0x30 && vk <= 0x39:
+		return string(rune(vk))
+	case vk >= 0x70 && vk <= 0x87:
+		return fmt.Sprintf("f%d", vk-0x6F)
+	}
+	mapping := map[int]string{
+		0x08: "backspace", 0x09: "tab", 0x0D: "enter",
+		0x10: "shift", 0xA0: "shift", 0xA1: "shift",
+		0x11: "ctrl", 0xA2: "ctrl", 0xA3: "ctrl",
+		0x12: "alt", 0xA4: "alt", 0xA5: "alt",
+		0x13: "pause", 0x14: "caps_lock",
+		0x20: "space", 0x21: "page_up", 0x22: "page_down", 0x23: "end", 0x24: "home",
+		0x25: "left", 0x26: "up", 0x27: "right", 0x28: "down",
+		0x2C: "print_screen", 0x2D: "insert", 0x2E: "delete",
+		0x90: "num_lock", 0x91: "scroll_lock",
+	}
+	return mapping[vk]
+}
+
+var bindingKeysOrder = []string{"STT_LISTEN", "STT_KEY", "STT_TEAMKEY", "STT_KEY_AUTO", "STT_TEAMKEY_AUTO"}
+
+func findBindingConflict(values map[string]string, targetKey, candidate string) string {
+	canon := canonicalGameKey(candidate)
+	if canon == "" {
+		return ""
+	}
+	for _, key := range bindingKeysOrder {
+		if key == targetKey {
+			continue
+		}
+		if canonicalGameKey(values[key]) == canon {
+			return key
+		}
+	}
+	return ""
+}
+
+func validateConfigValues(values map[string]string) error {
+	seen := map[string]string{}
+	for _, key := range bindingKeysOrder {
+		raw := values[key]
+		if !validBinding(raw) {
+			return fmt.Errorf("%s: unsupported key %q; use a single letter/number, named key, or mouse1–mouse5", settingFor(key).Label, raw)
+		}
+		norm := normalizeBindingKey(raw)
+		if (key == "STT_LISTEN" || key == "STT_KEY" || key == "STT_TEAMKEY") && norm == "" {
+			return fmt.Errorf("%s must have a key binding", settingFor(key).Label)
+		}
+		if canon := canonicalGameKey(norm); canon != "" {
+			if prev, exists := seen[canon]; exists {
+				return fmt.Errorf("%s and %s cannot share the same key (%s)", settingFor(prev).Label, settingFor(key).Label, canon)
+			}
+			seen[canon] = key
+		}
+	}
+	for _, key := range []string{"STT_EXEC_FILE", "STT_OUTPUT_FILE"} {
+		if !cfgFilename.MatchString(values[key]) {
+			return fmt.Errorf("%s must be a plain filename ending in .cfg, without folders or spaces", settingFor(key).Label)
+		}
+	}
+	if strings.EqualFold(values["STT_EXEC_FILE"], values["STT_OUTPUT_FILE"]) {
+		return errors.New("Game bindings and speech output must use different .cfg filenames")
+	}
+	type numericRule struct {
+		key      string
+		low, high float64
+		integer  bool
+	}
+	for _, rule := range []numericRule{
+		{"STT_MIN_AUDIO_LENGTH", 0, 3, false},
+		{"STT_PRE_ROLL_MS", 0, 1000, true},
+		{"STT_TAIL_MS", 0, 1000, true},
+		{"STT_MAX_RECORD_SECONDS", 1, 120, false},
+		{"STT_QUEUE_SIZE", 1, 10, true},
+		{"STT_CLEAR_DELAY", 0.2, 10, false},
+		{"STT_BEAM_SIZE", 1, 10, true},
+		{"STT_CPU_THREADS", 1, 64, true},
+	} {
+		n, err := strconv.ParseFloat(strings.TrimSpace(values[rule.key]), 64)
+		if err != nil || math.IsNaN(n) || math.IsInf(n, 0) || n < rule.low || n > rule.high || (rule.integer && math.Trunc(n) != n) {
+			kind := "a number"
+			if rule.integer {
+				kind = "an integer"
+			}
+			return fmt.Errorf("%s must be %s from %g to %g", settingFor(rule.key).Label, kind, rule.low, rule.high)
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(values["STT_WHISPER_DEVICE"])) {
+	case "auto", "cuda", "cpu":
+	default:
+		return errors.New("Recognition device must be auto, cuda, or cpu")
+	}
+	return nil
+}
+
+func clampMinTrack(minW, minH, workW, workH, margin int) (int, int) {
+	if workW > 0 {
+		minW = min(minW, max(1, workW-margin))
+	}
+	if workH > 0 {
+		minH = min(minH, max(1, workH-margin))
+	}
+	return minW, minH
 }

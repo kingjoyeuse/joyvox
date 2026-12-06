@@ -2,10 +2,8 @@
 [CmdletBinding()]
 param()
 $ErrorActionPreference = 'Stop'
-$root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-if (-not (Get-Command go.exe -ErrorAction SilentlyContinue)) {
-    throw 'Install Go 1.23 or later to rebuild the launcher, or use the included GitHub Actions workflow. Running joyvox.exe does not need Go.'
-}
+. (Join-Path $PSScriptRoot 'setup-go.ps1')
+$root = $joyRoot
 $python = $null
 # No python3: Windows may redirect that alias to the Microsoft Store.
 foreach ($command in @(Get-Command python.exe -All -CommandType Application -ErrorAction SilentlyContinue)) {
@@ -18,6 +16,12 @@ if (-not $python) {
             $m = [regex]::Match([string]$line, '(?i)((?:[a-z]:\\|\\\\)[^\r\n]*?python\.exe)\s*$')
             if ($m.Success -and (Test-Path -LiteralPath $m.Groups[1].Value -PathType Leaf)) { $python = $m.Groups[1].Value; break }
         }
+    }
+}
+if (-not $python) {
+    foreach ($candidate in @('.joyvox\python\python.exe', '.joyvox\venv\Scripts\python.exe')) {
+        $full = Join-Path $root $candidate
+        if (Test-Path -LiteralPath $full -PathType Leaf) { $python = $full; break }
     }
 }
 if (-not $python) { throw 'Python 3.10 or later is needed to build the resource/package files. Install Python, or use GitHub Actions.' }

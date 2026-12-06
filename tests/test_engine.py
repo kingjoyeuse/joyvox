@@ -62,6 +62,8 @@ class EngineTests(unittest.TestCase):
             ),
         )
         engine._cache_miss_errors = (CacheMiss,)
+        # Helper injects test doubles instead of calling _prepare_windows_dlls().
+        engine._cuda_libraries_checked = True
         def download(name, **options):
             self.downloads.append((name, options))
             return str(self.model_dir)
@@ -192,6 +194,7 @@ class EngineTests(unittest.TestCase):
 
     def test_windows_cuda_preflight_keeps_handles_and_checks_only_once(self):
         engine = self.engine()
+        engine._cuda_libraries_checked = False
         checked = []
         def win_dll(name):
             checked.append(name)
@@ -207,6 +210,7 @@ class EngineTests(unittest.TestCase):
 
     def test_windows_missing_cuda_library_is_a_catchable_error(self):
         engine = self.engine()
+        engine._cuda_libraries_checked = False
         def win_dll(name):
             raise OSError("module not found")
         with patch("joyvox_engine.os.name", "nt"), patch(

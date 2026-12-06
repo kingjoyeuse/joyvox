@@ -74,6 +74,23 @@ class LauncherSupportTests(unittest.TestCase):
             self.assertIn('exec custom-bindings.cfg', (root / 'custom-bindings.cfg').read_text())
             self.assertFalse((root / 'joyvox.cfg').exists())
 
+    def test_source_manifest_includes_tracked_docs_and_funding(self):
+        tools_dir = Path(__file__).resolve().parents[1] / 'tools'
+        sys.path.insert(0, str(tools_dir))
+        try:
+            import build_release
+            manifest = build_release.source_manifest('4.2.5')['files']
+        finally:
+            if str(tools_dir) in sys.path:
+                sys.path.remove(str(tools_dir))
+        for required in (
+            'AGENTS.md',
+            '.github/FUNDING.yml',
+            'docs/screenshots/joyvox-main.png',
+            'docs/screenshots/joyvox-settings.png',
+        ):
+            self.assertIn(required, manifest)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -144,12 +144,14 @@ def generate_resources(version: str):
 
 def source_manifest(version: str):
     files = []
-    for folder in ('app', 'gui', 'tools', 'defaults', 'tests', '.github'):
+    for folder in ('app', 'gui', 'tools', 'defaults', 'tests', 'docs', '.github'):
         base = ROOT / folder
+        if not base.is_dir():
+            continue
         for path in base.rglob('*'):
             if not path.is_file() or '__pycache__' in path.parts or 'payload' in path.parts:
                 continue
-            if path.suffix.lower() in ('.py', '.go', '.cpp', '.json', '.manifest', '.ps1', '.cmd', '.bat', '.yml', '.yaml', '.cfg', '.ogg', '.ico'):
+            if path.suffix.lower() in ('.py', '.go', '.cpp', '.json', '.manifest', '.ps1', '.cmd', '.bat', '.yml', '.yaml', '.cfg', '.ogg', '.ico', '.png'):
                 files.append(path)
     for name in ('AGENTS.md', 'VERSION', 'requirements.txt', 'go.mod', 'go.sum', 'README.md', 'RELEASING.md',
                  'RELEASE_NOTES.md', 'NOTICE.md', '.gitignore', '.gitattributes',

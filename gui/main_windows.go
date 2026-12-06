@@ -602,34 +602,92 @@ type Event struct {
 	done       bool
 }
 
-var events = make(chan Event, 512)
+const maxQueuedLogEvents = 4096
 
-func emit(e Event) { events <- e; post(app.window, wmEvent, 0, 0) }
+type EventQueue struct {
+	mu    sync.Mutex
+	items []Event
+}
+
+func isImportantEvent(e Event) bool {
+	if e.done || strings.Contains(e.text, "] READY") {
+		return true
+	}
+	return strings.Contains(strings.ToUpper(e.text), "ERROR:")
+}
+
+func (q *EventQueue) Push(e Event) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	wasEmpty := len(q.items) == 0
+	if len(q.items) >= maxQueuedLogEvents {
+		dropIdx := -1
+		for i, item := range q.items {
+			if !isImportantEvent(item) {
+				dropIdx = i
+				break
+			}
+		}
+		if dropIdx >= 0 {
+			q.items = append(q.items[:dropIdx], q.items[dropIdx+1:]...)
+		} else if !isImportantEvent(e) {
+			return false
+		}
+	}
+	q.items = append(q.items, e)
+	return wasEmpty
+}
+
+func (q *EventQueue) Pop() (Event, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.items) == 0 {
+		return Event{}, false
+	}
+	e := q.items[0]
+	q.items[0] = Event{}
+	q.items = q.items[1:]
+	if len(q.items) == 0 {
+		q.items = nil
+	}
+	return e, true
+}
+
+var eventQueue EventQueue
+
+func emit(e Event) {
+	if eventQueue.Push(e) && app.window != 0 {
+		post(app.window, wmEvent, 0, 0)
+	}
+}
 func (j *Job) Write(data []byte) (int, error) {
+	var emitted []string
 	j.mu.Lock()
-	defer j.mu.Unlock()
 	n := len(data)
 	if j.output.Len() < 1024*1024 {
 		j.output.Write(data[:min(n, 1024*1024-j.output.Len())])
 	}
-	if j.kind == "devices" {
-		return n, nil
-	}
-	j.partial += string(data)
-	for {
-		index := strings.IndexAny(j.partial, "\n\r")
-		if index < 0 {
-			break
+	if j.kind != "devices" {
+		j.partial += string(data)
+		for {
+			index := strings.IndexAny(j.partial, "\n\r")
+			if index < 0 {
+				break
+			}
+			line := j.partial[:index]
+			j.partial = j.partial[index+1:]
+			if strings.TrimSpace(line) != "" {
+				emitted = append(emitted, line)
+			}
 		}
-		line := j.partial[:index]
-		j.partial = j.partial[index+1:]
-		if strings.TrimSpace(line) != "" {
-			emit(Event{kind: j.kind, text: line})
+		if len(j.partial) > 16000 {
+			emitted = append(emitted, j.partial)
+			j.partial = ""
 		}
 	}
-	if len(j.partial) > 16000 {
-		emit(Event{kind: j.kind, text: j.partial})
-		j.partial = ""
+	j.mu.Unlock()
+	for _, line := range emitted {
+		emit(Event{kind: j.kind, text: line})
 	}
 	return n, nil
 }
@@ -708,14 +766,16 @@ func startJob(kind, executable string, args ...string) {
 			err = cmd.Wait()
 		}
 		job.mu.Lock()
-		if job.partial != "" {
-			emit(Event{kind: kind, text: job.partial})
-		}
+		partial := job.partial
+		job.partial = ""
 		if job.group != 0 {
 			syscall.CloseHandle(syscall.Handle(job.group))
 			job.group = 0
 		}
 		job.mu.Unlock()
+		if strings.TrimSpace(partial) != "" {
+			emit(Event{kind: kind, text: partial})
+		}
 		emit(Event{kind: kind, job: job, err: err, done: true})
 	}()
 	refreshButtons()
@@ -843,9 +903,11 @@ func stopBackend() {
 }
 func processEvents() {
 	for {
-		select {
-		case e := <-events:
-			if !e.done {
+		e, ok := eventQueue.Pop()
+		if !ok {
+			return
+		}
+		if !e.done {
 				appendLog(e.text)
 				if e.kind == "backend" && strings.Contains(e.text, "] READY") && !app.stopping {
 					if model := readyModel(e.text); model != "" {
@@ -933,9 +995,6 @@ func processEvents() {
 			if app.closing && len(app.jobs) == 0 {
 				user32.NewProc("DestroyWindow").Call(app.window)
 			}
-		default:
-			return
-		}
 	}
 }
 func createMainControls() {
@@ -1071,58 +1130,22 @@ type DrawItemStruct struct {
 	ItemData                                      uintptr
 }
 
-func modifiersPrefix() string {
-	parts := []string{}
-	for _, item := range []struct {
-		VK   uintptr
-		Name string
-	}{{0x11, "ctrl"}, {0x10, "shift"}, {0x12, "alt"}} {
-		state, _, _ := user32.NewProc("GetKeyState").Call(item.VK)
-		if state&0x8000 != 0 {
-			parts = append(parts, item.Name)
-		}
-	}
-	if len(parts) == 0 {
-		return ""
-	}
-	return strings.Join(parts, "+") + "+"
-}
-func keyToken(vk uintptr) string {
-	v := int(vk)
-	switch {
-	case v >= 0x41 && v <= 0x5A:
-		return modifiersPrefix() + strings.ToLower(string(rune(v)))
-	case v >= 0x30 && v <= 0x39:
-		return modifiersPrefix() + string(rune(v))
-	case v >= 0x70 && v <= 0x87:
-		return modifiersPrefix() + fmt.Sprintf("f%d", v-0x6F)
-	}
-	mapping := map[int]string{0x09: "tab", 0x0D: "enter", 0x20: "space", 0x25: "left", 0x26: "up", 0x27: "right", 0x28: "down", 0x21: "pgup", 0x22: "pgdn", 0x24: "home", 0x23: "end", 0x2D: "ins", 0x2E: "del", 0x08: "backspace"}
-	if name, ok := mapping[v]; ok {
-		return modifiersPrefix() + name
-	}
-	return ""
-}
+func keyToken(vk uintptr) string { return vkToBinding(int(vk)) }
 func mouseToken(msg uint32, wparam uintptr) string {
-	base := ""
 	switch msg {
 	case 0x201:
-		base = "mouse1"
+		return "mouse1"
 	case 0x204:
-		base = "mouse2"
+		return "mouse2"
 	case 0x207:
-		base = "mouse3"
+		return "mouse3"
 	case 0x20B:
 		if (wparam>>16)&0xffff == 1 {
-			base = "mouse4"
-		} else {
-			base = "mouse5"
+			return "mouse4"
 		}
+		return "mouse5"
 	}
-	if base == "" {
-		return ""
-	}
-	return modifiersPrefix() + base
+	return ""
 }
 func beginBindCapture(id int) {
 	if !fieldsUnlocked() {
@@ -1134,7 +1157,7 @@ func beginBindCapture(id int) {
 	}
 	app.capturingBind = id
 	refreshBindButtons()
-	setRun("Press a key or combo for "+captureBindLabel(id)+". Esc cancels.", false)
+	setRun("Press a key or mouse button for "+captureBindLabel(id)+". Esc cancels.", false)
 	user32.NewProc("SetFocus").Call(app.window)
 }
 func cancelBindCapture() {
@@ -1147,7 +1170,16 @@ func cancelBindCapture() {
 }
 func completeBindCapture(token string) {
 	key := bindConfigKey(app.capturingBind)
-	if key == "" || token == "" {
+	token = normalizeBindingKey(token)
+	if key == "" || token == "" || !validBinding(token) {
+		return
+	}
+	if conflict := findBindingConflict(app.config.Values, key, token); conflict != "" {
+		app.capturingBind = 0
+		refreshBindButtons()
+		msg := "ERROR: " + token + " is already assigned to " + settingFor(conflict).Label + ". Choose a different key."
+		appendLog(msg)
+		setRun("ERROR: "+token+" is already used by "+settingFor(conflict).Label+".", true)
 		return
 	}
 	previous := app.config.Values[key]
@@ -1185,6 +1217,11 @@ func interceptBindInput(msg *WinMsg) bool {
 		}
 		return true
 	case 0x101, 0x105, 0x102, 0x106: // key up / generated character while waiting
+		if msg.Message == 0x101 && msg.WParam == 0x2C {
+			if token := keyToken(msg.WParam); token != "" {
+				completeBindCapture(token)
+			}
+		}
 		return true
 	case 0x201, 0x204, 0x207, 0x20B:
 		if token := mouseToken(msg.Message, msg.WParam); token != "" {
@@ -1254,7 +1291,9 @@ func mainProc(hwnd uintptr, msg uint32, wparam, lparam uintptr) uintptr {
 		return 0
 	case 0x24:
 		m := (*MinMax)(unsafe.Pointer(lparam))
-		m.MinTrack = Point{int32(sc(830)), int32(sc(800))}
+		work := workAreaFor(hwnd)
+		minW, minH := clampMinTrack(sc(830), sc(800), int(work.Right-work.Left), int(work.Bottom-work.Top), sc(20))
+		m.MinTrack = Point{int32(minW), int32(minH)}
 		return 0
 	case 0x2E0: // WM_DPICHANGED
 		app.dpi = int(wparam & 0xffff)

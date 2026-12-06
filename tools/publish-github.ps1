@@ -68,6 +68,8 @@ function Test-SourcePath([string]$Path) {
         $Path -match '^tools/[A-Za-z0-9_.-]+\.(?:py|ps1)$' -or
         $Path -match '^defaults/joyvox_(?:config|dictionary)\.cfg$' -or
         $Path -match '^tests/(?:test_[A-Za-z0-9_]+|__init__)\.py$' -or
+        $Path -match '^docs/screenshots/[A-Za-z0-9_.-]+\.png$' -or
+        $Path -match '^\.github/FUNDING\.yml$' -or
         $Path -match '^\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml$'
     )
 }
@@ -78,7 +80,7 @@ function Get-SourcePaths {
         'CHANGELOG.md', 'VALIDATION.txt', 'VERSION', 'go.mod', 'go.sum', 'requirements.txt', 'Publish-to-GitHub.cmd', '.gitignore', '.gitattributes')) {
         if (Test-Path -LiteralPath (Join-Path $Root $name) -PathType Leaf) { $candidates += $name }
     }
-    foreach ($folder in @('app', 'gui', 'tools', 'defaults', 'tests', '.github\workflows')) {
+    foreach ($folder in @('app', 'gui', 'tools', 'defaults', 'tests', 'docs', '.github')) {
         $path = Join-Path $Root $folder
         if (Test-Path -LiteralPath $path -PathType Container) {
             foreach ($item in Get-ChildItem -LiteralPath $path -File -Recurse -Force) {
