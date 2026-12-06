@@ -374,25 +374,112 @@ func comboSubclassProc(h uintptr, msg uint32, w, l, id, ref uintptr) uintptr {
 	return defSubclass(h, msg, w, l)
 }
 
+type BitmapInfoHeader struct {
+	Size          uint32
+	Width, Height int32
+	Planes        uint16
+	BitCount      uint16
+	Compression   uint32
+	SizeImage     uint32
+	XPelsPerMeter int32
+	YPelsPerMeter int32
+	ClrUsed       uint32
+	ClrImportant  uint32
+}
+
+func renderAAIcon(size int, ink, bg uintptr, inside func(nx, ny float64) bool) []uint32 {
+	if size <= 0 {
+		return nil
+	}
+	pixels := make([]uint32, size*size)
+	inkR, inkG, inkB := float64(ink&0xFF), float64((ink>>8)&0xFF), float64((ink>>16)&0xFF)
+	bgR, bgG, bgB := float64(bg&0xFF), float64((bg>>8)&0xFF), float64((bg>>16)&0xFF)
+	const sub = 4
+	for py := 0; py < size; py++ {
+		for px := 0; px < size; px++ {
+			hits := 0
+			for sy := 0; sy < sub; sy++ {
+				ny := (float64(py)+(float64(sy)+0.5)/float64(sub))*2.0/float64(size) - 1.0
+				for sx := 0; sx < sub; sx++ {
+					nx := (float64(px)+(float64(sx)+0.5)/float64(sub))*2.0/float64(size) - 1.0
+					if inside(nx, ny) {
+						hits++
+					}
+				}
+			}
+			a := float64(hits) / float64(sub*sub)
+			r := uint32(math.Round(bgR + (inkR-bgR)*a))
+			g := uint32(math.Round(bgG + (inkG-bgG)*a))
+			b := uint32(math.Round(bgB + (inkB-bgB)*a))
+			pixels[py*size+px] = b | (g << 8) | (r << 16)
+		}
+	}
+	return pixels
+}
+
+func blitAAIcon(dc uintptr, x, y int32, size int, ink, bg uintptr, inside func(nx, ny float64) bool) {
+	pixels := renderAAIcon(size, ink, bg, inside)
+	if len(pixels) == 0 {
+		return
+	}
+	bi := BitmapInfoHeader{
+		Size:     uint32(unsafe.Sizeof(BitmapInfoHeader{})),
+		Width:    int32(size),
+		Height:   -int32(size),
+		Planes:   1,
+		BitCount: 32,
+	}
+	gdi32.NewProc("SetDIBitsToDevice").Call(dc, uintptr(x), uintptr(y), uintptr(size), uintptr(size), 0, 0, 0, uintptr(size), uintptr(unsafe.Pointer(&pixels[0])), uintptr(unsafe.Pointer(&bi)), 0)
+	runtime.KeepAlive(pixels)
+	runtime.KeepAlive(&bi)
+}
+
+func gearShape(nx, ny float64) bool {
+	r := math.Hypot(nx, ny)
+	if r < 0.35 || r > 0.94 {
+		return false
+	}
+	if r <= 0.72 {
+		return true
+	}
+	const sector = math.Pi / 4
+	angle := math.Atan2(ny, nx)
+	if angle < 0 {
+		angle += 2 * math.Pi
+	}
+	a := math.Mod(angle+sector/2, sector) - sector/2
+	lx := r * math.Cos(a)
+	ly := math.Abs(r * math.Sin(a))
+	if lx < 0.62 || lx > 0.94 {
+		return false
+	}
+	const rOuter, wBase, wTip, rc = 0.94, 0.175, 0.125, 0.045
+	t := (lx - 0.62) / (rOuter - 0.62)
+	halfW := wBase + (wTip-wBase)*t
+	if ly > halfW {
+		return false
+	}
+	if lx <= rOuter-rc || ly <= halfW-rc {
+		return true
+	}
+	return math.Hypot(lx-(rOuter-rc), ly-(halfW-rc)) <= rc
+}
+
+func dotShape(nx, ny float64) bool {
+	return math.Hypot(nx, ny) <= 0.80
+}
+
 func buttonIcon(dc uintptr, id int, x, y, size int32, ink, bg uintptr) {
 	if id == idStart {
-		fillPolygon(dc, []Point{{x, y}, {x, y + size}, {x + size, y + size/2}}, ink)
+		if isRunning("backend") && !app.stopping {
+			blitAAIcon(dc, x, y, int(size), green, bg, dotShape)
+		} else {
+			fillPolygon(dc, []Point{{x, y}, {x, y + size}, {x + size, y + size/2}}, ink)
+		}
 	} else if id == idStop {
 		fillRectColor(dc, Rect{x, y, x + size, y + size}, ink)
 	} else if id == idConfig {
-		cx, cy := float64(x+size/2), float64(y+size/2)
-		points := make([]Point, 32)
-		for i := range points {
-			radius := float64(size) / 2
-			if i%4 == 0 || i%4 == 3 {
-				radius *= .70
-			}
-			angle := float64(i) * math.Pi / 16
-			points[i] = Point{int32(math.Round(cx + math.Cos(angle)*radius)), int32(math.Round(cy + math.Sin(angle)*radius))}
-		}
-		fillPolygon(dc, points, ink)
-		center := size / 4
-		fillEllipse(dc, Rect{x + size/2 - center, y + size/2 - center, x + size/2 + center + 1, y + size/2 + center + 1}, bg)
+		blitAAIcon(dc, x, y, int(size), ink, bg, gearShape)
 	} else if id == idExeBrowse || id == idOutputBrowse {
 		stroke := max(1, sc(2))
 		drawLine(dc, []Point{{x + size/10, y + size*2/5}, {x + size/10, y + size/5}, {x + size*2/5, y + size/5}, {x + size/2, y + size*3/10}, {x + size*9/10, y + size*3/10}, {x + size*9/10, y + size*2/5}}, ink, stroke)
@@ -418,7 +505,9 @@ func drawOwnerButton(l uintptr) bool {
 	if id == idConfig {
 		bg = panel
 	}
+	runningStart := id == idStart && isRunning("backend") && !app.stopping
 	enabled := isEnabled(di.HwndItem) && di.ItemState&4 == 0
+	var border uintptr
 	if enabled {
 		switch id {
 		case idInstall:
@@ -439,12 +528,19 @@ func drawOwnerButton(l uintptr) bool {
 		} else if di.ItemState&0x40 != 0 {
 			bg = shade(bg, 9)
 		}
+	} else if runningStart {
+		bg = greenDark
+		ink = fg
+		border = green
 	} else {
 		ink = muted
 	}
 	fillRectColor(di.HDC, di.RcItem, bg)
 	if id != idConfig {
-		frameRectColor(di.HDC, di.RcItem, shade(bg, 10))
+		if border == 0 {
+			border = shade(bg, 10)
+		}
+		frameRectColor(di.HDC, di.RcItem, border)
 	}
 	font := send(di.HwndItem, 0x31, 0, 0)
 	if font == 0 {

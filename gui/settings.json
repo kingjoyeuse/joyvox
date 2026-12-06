@@ -24,6 +24,12 @@
     "Where speech models are cached. Relative paths are relative to this JoyVox folder. Leave blank for the backend default cache."
   ],
   [
+    "STT_AUTO_START",
+    "Auto-start when ready",
+    "no",
+    "Automatically start JoyVox after startup checks and microphone discovery finish."
+  ],
+  [
     "STT_LISTEN",
     "Push-to-talk key",
     "mouse4",

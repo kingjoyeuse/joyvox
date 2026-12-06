@@ -29,6 +29,7 @@ const (
 	wmInitialize = 0x8002
 	idInstall    = 100 + iota
 	idGPU
+	idAutoStart
 	idExe
 	idExeBrowse
 	idOutput
@@ -97,6 +98,7 @@ type AppState struct {
 	ready, initialized, closing, stopping, depError, runError, autoError                                                              bool
 	stopDeadline, closeDeadline, lastAutoCheck                                                                                        time.Time
 	pendingBindings                                                                                                                   bool
+	autoStartPending                                                                                                                  bool
 	capturingBind                                                                                                                     int
 	editorState                                                                                                                       *EditorState
 	depsChecked, modelUpdating                                                                                                        bool
@@ -115,8 +117,10 @@ func sc(v int) int {
 	}
 	return v * app.dpi / 96
 }
+func isCheckboxID(id int) bool { return id == idGPU || id == idAutoStart }
+
 func control(parent uintptr, class, text string, style uint32, id int, ex uint32) uintptr {
-	if class == "BUTTON" && id != idGPU {
+	if class == "BUTTON" && !isCheckboxID(id) {
 		style = (style &^ 0xF) | 0xB // BS_OWNERDRAW, with tab/navigation flags preserved
 	}
 	if class == "COMBOBOX" {
@@ -131,7 +135,7 @@ func control(parent uintptr, class, text string, style uint32, id int, ex uint32
 	case "COMBOBOX":
 		themeCombo(h)
 	case "BUTTON":
-		if id == idGPU {
+		if isCheckboxID(id) {
 			themeCheckbox(h)
 		}
 	case "EDIT":
@@ -219,7 +223,9 @@ func layout() {
 	place(app.controls[idConfig], gearX, 38, 36, 36)
 	place(app.controls[idStop], w-277, 38, 96, 36)
 	place(app.controls[idStart], w-169, 38, 145, 36)
-	place(app.controls[idRun], max(24, w-444), 85, min(420, inner), 24)
+	runX := max(24, w-444)
+	place(app.controls[idRun], runX, 85, min(420, inner), 24)
+	place(app.controls[idAutoStart], 88, 93, max(0, min(220, runX-96)), 23)
 
 	app.dependencyRect = Rect{int32(sc(24)), int32(sc(132)), int32(sc(w - 24)), int32(sc(278))}
 	place(app.controls[idDeps], 38, 145, inner-292, 23)
@@ -421,17 +427,29 @@ func estimates() string {
 	}
 	return text
 }
-func refreshButtons() {
+func canStartBackend() bool {
 	if app.controls[idStart] == 0 {
-		return
+		return false
 	}
 	exe := resolve(app.root, getText(app.controls[idExe]))
 	validExe := fileExists(exe) && strings.EqualFold(filepath.Ext(exe), ".exe")
 	validOutput := dirExists(resolve(app.root, getText(app.controls[idOutput])))
+	return app.ready && coreReady() && validExe && validOutput && fieldsUnlocked() && !isRunning("status")
+}
+func refreshButtons() {
+	if app.controls[idStart] == 0 {
+		return
+	}
 	for _, id := range []int{idExe, idExeBrowse, idOutput, idOutputBrowse, idMic, idMicRefresh, idModel, idConfig, idGPU, idBindTalk, idBindPublicAuto, idBindTeamAuto, idBindPublicSend, idBindTeamSend} {
 		enabled(app.controls[id], fieldsUnlocked())
 	}
-	enabled(app.controls[idStart], app.ready && coreReady() && validExe && validOutput && fieldsUnlocked() && !isRunning("status"))
+	enabled(app.controls[idAutoStart], !app.closing)
+	enabled(app.controls[idStart], canStartBackend())
+	if isRunning("backend") {
+		setText(app.controls[idStart], "JoyVox ON")
+	} else {
+		setText(app.controls[idStart], "Start JoyVox")
+	}
 	enabled(app.controls[idStop], isRunning("backend") && !app.stopping && !app.closing)
 	enabled(app.controls[idInstall], app.ready && fieldsUnlocked() && !isRunning("status"))
 	if isRunning("install") {
@@ -441,7 +459,7 @@ func refreshButtons() {
 	}
 	refreshModelDisplay()
 	setText(app.controls[idEstimate], estimates())
-	for _, id := range []int{idInstall, idStart, idStop, idGPU} {
+	for _, id := range []int{idInstall, idStart, idStop, idGPU, idAutoStart} {
 		invalidate(app.controls[id])
 	}
 	refreshBindButtons()
@@ -523,6 +541,11 @@ func refreshForm(detect bool) {
 	app.actualModel = ""
 	setSelectedModel(app.config.Values["STT_WHISPER_MODEL"])
 	fillMics(app.micOptions, app.config.Values["STT_AUDIO_INPUT_INDEX"])
+	autoChecked := uintptr(0)
+	if truth(app.config.Values["STT_AUTO_START"]) {
+		autoChecked = 1
+	}
+	send(app.controls[idAutoStart], 0xF1, autoChecked, 0)
 	refreshButtons()
 }
 func gameChanged() {
@@ -549,6 +572,11 @@ func saveMain(validate bool) bool {
 	}
 	app.config.Values["STT_WHISPER_MODEL"] = selectedModel()
 	app.config.Values["STT_AUDIO_INPUT_INDEX"] = selectedMic()
+	if send(app.controls[idAutoStart], 0xF0, 0, 0) == 1 {
+		app.config.Values["STT_AUTO_START"] = "yes"
+	} else {
+		app.config.Values["STT_AUTO_START"] = "no"
+	}
 	if fileExists(exe) {
 		addGameAllowList(&app.config, exe)
 	}
@@ -876,6 +904,7 @@ func startBackend() {
 	if !coreReady() || isRunning("backend") || !saveMain(true) {
 		return
 	}
+	app.autoStartPending = false
 	python := pythonPath()
 	if python == "" {
 		setRun("ERROR: compatible Python is unavailable. Use Install / repair.", true)
@@ -890,6 +919,23 @@ func startBackend() {
 	appendLog("Starting speech recognition. " + modelEstimate(app.config.Values["STT_WHISPER_MODEL"], app.config.Values["STT_CPU_MODEL"], app.config.Values["STT_WHISPER_DEVICE"], app.deps["gpu"] == "ready"))
 	setRun("Loading speech recognition… wait for READY before speaking.", false)
 	startJob("backend", python, "-X", "utf8", "-u", filepath.Join(app.root, ".joyvox", "app", "joyvox.py"), "--config", filepath.Join(app.root, "joyvox_config.cfg"), "--stop-file", stop)
+}
+
+var launchBackend = startBackend
+
+func maybeAutoStart() {
+	if !app.autoStartPending || app.closing {
+		return
+	}
+	if isRunning("status") || isRunning("install") || isRunning("devices") || isRunning("bindings") {
+		return
+	}
+	app.autoStartPending = false
+	if app.editor != 0 || app.capturingBind != 0 || !truth(app.config.Values["STT_AUTO_START"]) || !canStartBackend() {
+		return
+	}
+	appendLog("Auto-start enabled; starting JoyVox automatically.")
+	launchBackend()
 }
 func stopBackend() {
 	if !isRunning("backend") || app.stopping {
@@ -992,6 +1038,7 @@ func processEvents() {
 				}
 			}
 			refreshButtons()
+			maybeAutoStart()
 			if app.closing && len(app.jobs) == 0 {
 				user32.NewProc("DestroyWindow").Call(app.window)
 			}
@@ -1006,6 +1053,7 @@ func createMainControls() {
 	label("title", "JoyVox  "+version)
 	setFont(app.labels["title"], app.titleFont)
 	label("tagline", "Speech to in-game chat for Quake 2 engine games.")
+	add(idAutoStart, "BUTTON", "Auto-start when ready", tabstop|3, 0)
 	add(idConfig, "BUTTON", "Advanced settings", tabstop, 0)
 	add(idStop, "BUTTON", "Stop", tabstop|0x0000000B, 0)
 	add(idStart, "BUTTON", "Start JoyVox", tabstop|0x0000000B|1, 0)
@@ -1090,6 +1138,7 @@ func initialize() {
 	app.ready = true
 	app.initialized = true
 	refreshForm(true)
+	app.autoStartPending = truth(app.config.Values["STT_AUTO_START"])
 	nativeMics()
 	appendLog("JoyVox " + version + " · speech recognition runs locally. Select the game and output folder, then install dependencies if needed.")
 	startStatus(false)
@@ -1348,6 +1397,23 @@ func mainProc(hwnd uintptr, msg uint32, wparam, lparam uintptr) uintptr {
 			startStatus(true)
 		case idGPU:
 			refreshButtons()
+		case idAutoStart:
+			checked := send(app.controls[idAutoStart], 0xF0, 0, 0) == 1
+			if checked {
+				app.config.Values["STT_AUTO_START"] = "yes"
+				if isRunning("status") || isRunning("devices") || isRunning("bindings") {
+					app.autoStartPending = true
+				}
+			} else {
+				app.config.Values["STT_AUTO_START"] = "no"
+				app.autoStartPending = false
+			}
+			if app.initialized {
+				if err := app.config.Save(); err != nil {
+					appendLog("ERROR: could not save auto-start setting: " + err.Error())
+				}
+			}
+			invalidate(app.controls[idAutoStart])
 		case idExeBrowse, idOutputBrowse:
 			browseMain(id)
 		case idMicRefresh:

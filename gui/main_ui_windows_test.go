@@ -1,6 +1,7 @@
 package main
 
 import (
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -68,8 +69,15 @@ func TestLauncherLayoutOrder(t *testing.T) {
 		return r
 	}
 	gear, stop, start := rect(app.controls[idConfig]), rect(app.controls[idStop]), rect(app.controls[idStart])
-	if !(gear.Right < stop.Left && stop.Right < start.Left && rect(app.controls[idRun]).Top > start.Bottom) {
+	run, autoStart, tagline, deps := rect(app.controls[idRun]), rect(app.controls[idAutoStart]), rect(app.labels["tagline"]), rect(app.controls[idDeps])
+	if !(gear.Right < stop.Left && stop.Right < start.Left && run.Top > start.Bottom) {
 		t.Fatal("header controls are not ordered gear, stop, start with status below")
+	}
+	if !(autoStart.Top >= tagline.Bottom && autoStart.Right < run.Left && autoStart.Bottom < deps.Top) {
+		t.Fatalf("auto-start checkbox overlaps header/status/deps: tagline=%+v auto=%+v run=%+v deps=%+v", tagline, autoStart, run, deps)
+	}
+	if getText(app.controls[idStart]) != "Start JoyVox" {
+		t.Fatalf("unexpected initial start caption: %q", getText(app.controls[idStart]))
 	}
 	bind, exe, model, activity := rect(app.controls[idBindTalk]), rect(app.controls[idExe]), rect(app.controls[idModel]), rect(app.controls[idLog])
 	if !(bind.Bottom < exe.Top && exe.Right < model.Left && model.Bottom < activity.Top) {
@@ -97,10 +105,16 @@ func TestLauncherLayoutOrder(t *testing.T) {
 	if isEnabled(app.controls[idModel]) {
 		t.Fatal("model picker remained enabled while recognition was running")
 	}
+	if getText(app.controls[idStart]) != "JoyVox ON" {
+		t.Fatalf("running start button caption was %q; want JoyVox ON", getText(app.controls[idStart]))
+	}
 	delete(app.jobs, "backend")
 	refreshButtons()
 	if !isEnabled(app.controls[idModel]) {
 		t.Fatal("model picker did not re-enable after recognition stopped")
+	}
+	if getText(app.controls[idStart]) != "Start JoyVox" {
+		t.Fatalf("stopped start button caption was %q; want Start JoyVox", getText(app.controls[idStart]))
 	}
 }
 
@@ -298,5 +312,96 @@ func TestCompleteBindCaptureRejectsDuplicatesAndSavesValidKey(t *testing.T) {
 	}
 	if app.runError || getText(app.controls[idRun]) != "Stopped · ready to start JoyVox" {
 		t.Fatalf("previous status not restored: err=%v status=%q", app.runError, getText(app.controls[idRun]))
+	}
+}
+
+func TestAutoStartCheckboxPersistenceAndTrigger(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	hr, _, _ := ole32.NewProc("CoInitializeEx").Call(0, 2)
+	if hrOK(hr) {
+		defer ole32.NewProc("CoUninitialize").Call()
+	}
+	if _, err := syscall.LoadDLL("Msftedit.dll"); err != nil {
+		t.Fatal(err)
+	}
+	previous := app
+	defer func() { app = previous }()
+
+	tempDir := t.TempDir()
+	gameDir := filepath.Join(tempDir, "kingpin")
+	outDir := filepath.Join(gameDir, "main")
+	if err := os.MkdirAll(outDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	exePath := filepath.Join(gameDir, "kingpin.exe")
+	if err := os.WriteFile(exePath, []byte("MZ"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	app = AppState{root: tempDir, dpi: 96, controls: map[int]uintptr{}, labels: map[string]uintptr{}, deps: map[string]string{}, jobs: map[string]*Job{}}
+	app.instance, _, _ = kernel32.NewProc("GetModuleHandleW").Call(0)
+	setFonts()
+	defer func() {
+		for _, f := range []uintptr{app.font, app.titleFont, app.logFont, app.smallFont, app.smallItalicFont} {
+			gdi32.NewProc("DeleteObject").Call(f)
+		}
+	}()
+	parent, destroy := testParent(t, 920, 870)
+	defer destroy()
+	app.window = parent
+	createMainControls()
+
+	cfgPath := filepath.Join(tempDir, "joyvox_config.cfg")
+	app.config = parseConfig(nil, cfgPath, true)
+	app.config.Values["STT_KINGPIN_EXE"] = exePath
+	app.config.Values["STT_OUTPUT_PATH"] = outDir
+	app.ready = true
+	app.initialized = true
+	app.deps["python"] = "ready"
+	app.deps["core"] = "ready"
+	refreshForm(false)
+
+	send(app.controls[idAutoStart], 0xF1, 1, 0)
+	if !saveMain(false) {
+		t.Fatal("saveMain failed")
+	}
+	app.config = loadConfig(cfgPath, true)
+	if app.config.Values["STT_AUTO_START"] != "yes" {
+		t.Fatalf("STT_AUTO_START did not persist: %q", app.config.Values["STT_AUTO_START"])
+	}
+	refreshForm(false)
+	if send(app.controls[idAutoStart], 0xF0, 0, 0) != 1 {
+		t.Fatal("Auto-start checkbox was not restored after reload")
+	}
+
+	starts := 0
+	origLaunch := launchBackend
+	launchBackend = func() { starts++ }
+	defer func() { launchBackend = origLaunch }()
+
+	app.autoStartPending = true
+	app.jobs["devices"] = &Job{}
+	maybeAutoStart()
+	if starts != 0 || !app.autoStartPending {
+		t.Fatalf("auto-start fired before startup jobs finished: starts=%d pending=%v", starts, app.autoStartPending)
+	}
+
+	delete(app.jobs, "devices")
+	maybeAutoStart()
+	if starts != 1 || app.autoStartPending {
+		t.Fatalf("auto-start did not trigger once ready: starts=%d pending=%v", starts, app.autoStartPending)
+	}
+
+	maybeAutoStart()
+	if starts != 1 {
+		t.Fatalf("auto-start fired more than once: starts=%d", starts)
+	}
+
+	app.config.Values["STT_AUTO_START"] = "no"
+	app.autoStartPending = true
+	maybeAutoStart()
+	if starts != 1 {
+		t.Fatalf("auto-start fired while disabled: starts=%d", starts)
 	}
 }

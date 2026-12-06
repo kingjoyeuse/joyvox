@@ -342,3 +342,55 @@ func TestEventQueueBoundsRoutineLogsAndPreservesImportantEvents(t *testing.T) {
 		t.Fatalf("lost important events under load: ready=%v error=%v done=%v", sawReady, sawError, sawDone)
 	}
 }
+
+func TestAutoStartSettingDefaults(t *testing.T) {
+	if !isBoolean("STT_AUTO_START") {
+		t.Fatal("STT_AUTO_START should be boolean")
+	}
+	if got := settingFor("STT_AUTO_START").Default; got != "no" {
+		t.Fatalf("unexpected default for STT_AUTO_START: %q", got)
+	}
+	cfg := parseConfig(nil, "", true)
+	for _, value := range []string{"yes", "no"} {
+		cfg.Values["STT_AUTO_START"] = value
+		if err := validateConfigValues(cfg.Values); err != nil {
+			t.Fatalf("STT_AUTO_START=%q rejected: %v", value, err)
+		}
+	}
+}
+
+func TestGearIconIsSymmetricAndAntiAliased(t *testing.T) {
+	const size = 24
+	pixels := renderAAIcon(size, fg, panel, gearShape)
+	if len(pixels) != size*size {
+		t.Fatalf("unexpected pixel count: %d", len(pixels))
+	}
+	pack := func(c uintptr) uint32 {
+		return uint32((c>>16)&0xFF) | (uint32((c>>8)&0xFF) << 8) | (uint32(c&0xFF) << 16)
+	}
+	bgPixel, fgPixel := pack(panel), pack(fg)
+	if pixels[12*size+12] != bgPixel {
+		t.Fatalf("center hole should be background: got 0x%06X want 0x%06X", pixels[12*size+12], bgPixel)
+	}
+	if pixels[6*size+12] != fgPixel {
+		t.Fatalf("ring pixel should be foreground: got 0x%06X want 0x%06X", pixels[6*size+12], fgPixel)
+	}
+	edgePixels := 0
+	for y := 0; y < size; y++ {
+		for x := 0; x < size; x++ {
+			p := pixels[y*size+x]
+			if p != pixels[y*size+(size-1-x)] {
+				t.Fatalf("gear icon is not horizontally symmetric at (%d,%d)", x, y)
+			}
+			if p != pixels[(size-1-y)*size+x] {
+				t.Fatalf("gear icon is not vertically symmetric at (%d,%d)", x, y)
+			}
+			if p != bgPixel && p != fgPixel {
+				edgePixels++
+			}
+		}
+	}
+	if edgePixels == 0 {
+		t.Fatal("expected anti-aliased edge pixels in rendered gear icon")
+	}
+}

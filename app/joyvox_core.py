@@ -35,6 +35,7 @@ DEFAULT_CONFIG = {
     "STT_MODEL_CACHE": "", "STT_CUDA_DLL_PATH": "",
     "STT_MODEL_WARMUP": "yes", "STT_CPU_THREADS": "4",
     "STT_SAVE_RECORDINGS": "no", "STT_RECORDINGS_PATH": "recordings",
+    "STT_AUTO_START": "no",
 }
 
 
