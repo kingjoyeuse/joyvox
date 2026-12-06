@@ -1,30 +1,28 @@
 # JoyVox development
 
-## Environment and workflow
+## Project layout
 
-- Repository: `https://github.com/kingjoyeuse/joyvox`, branch `main`. Local folder stays `C:\Repos\kingpin-joyvox`.
-- Native Windows Go GUI lives in `gui/`. Python recognition backend lives in `app/`.
-- Run `powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\build-dev.ps1` to prepare embedded resources, run launcher tests, and build `JoyVox-dev.exe`. The script installs Go locally from a checksum-verified official archive when needed. It creates `JoyVox - Latest Build.lnk` in the project root.
-- For direct Go commands, dot-source `tools\setup-go.ps1` first. Go and its build cache live in ignored `.joyvox/toolchains`; no global PATH changes are required.
-- Development builds preserve `joyvox.exe` and `release/`. Both launcher executables reside in the project root so they use the existing settings and runtime. Close the existing launcher before opening the development build because there is one instance per folder.
-- Do not overwrite or republish the existing v4.2.4 release. A changed release needs a new version and rebuilt package.
-- Inspect Git status and diff, stage only task-owned changes, and push verified source changes to the user-owned repository.
-- Use the model explicitly selected by the user. Do not restart a model-selection discussion during an implementation request.
-- GUI automation still requires the user's explicit consent. Compilation and logic tests do not constitute visual or in-game verification.
+- Repository: `https://github.com/kingjoyeuse/joyvox`, branch `main`, local folder `C:\Repos\kingpin-joyvox`.
+- `gui/`: Native Windows Go/Win32 launcher (stdlib only, no external Go modules).
+- `app/`: Python local speech-recognition backend (`faster-whisper`, `PyAudio`, `pynput`, `pygame`).
+- `defaults/`: Tracked pristine config and dictionary templates (`joyvox_config.cfg`, `joyvox_dictionary.cfg`).
+- `tools/`: Local Go setup, dev/release build scripts, runtime installer, dependency checker, and GitHub publisher.
+- `tests/`: Python backend regression tests (`tests/test_*.py`); Go launcher tests live in `gui/*_test.go`.
 
-## Interface
+## Build, test, and release workflow
 
-Match the user's second reference image. Header controls go in the upper-right in this order: gear, Stop, Start. Runtime status goes below them. Dependencies come next, then the five binding buttons without the Quick binds heading. Below that, put the executable, output folder, and microphone in a left column, and an always-visible voice-model picker with descriptions in the right column. Activity stays at the bottom.
+- Local dev build: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\build-dev.ps1`. This prepares embedded resources (`gui/payload/`, `gui/resource_windows_amd64.syso`), runs `go test ./gui`, builds `JoyVox-dev.exe`, and updates `JoyVox - Latest Build.lnk`.
+- Direct Go commands: dot-source `tools\setup-go.ps1` first. The local Go toolchain and build cache live in ignored `.joyvox\toolchains` (no global `PATH` changes needed).
+- Dev builds preserve `joyvox.exe` and `release\`. Close any running launcher before opening `JoyVox-dev.exe` (single instance per folder; both use the root config and `.joyvox` runtime).
+- Python tests: set `PYTHONPATH=app` and run `.\.joyvox\venv\Scripts\python.exe -m unittest discover -s tests -v`.
+- Releases: never overwrite or republish an existing tagged release. For a new version, update `VERSION`, `app/joyvox_core.py`, `gui/model.go`, `gui/joyvox.manifest`, and release notes, then rebuild with `tools\build-release.ps1`.
+- Verification: compilation and automated tests do not substitute for visual or in-game verification. Ask for explicit user consent before running GUI automation.
+- GitHub CLI quirk: `gh auth status` can fail when an unrelated saved account is expired even though `kingjoyeuse` works. Check `gh api user` instead; do not delete unrelated credentials.
 
-- The three path/microphone action buttons have the same width and use folder or refresh icons. The game is launched separately.
-- The always-visible model picker retains custom saved values, auto resolution, keyboard navigation, and the disabled state while recognition runs.
-- Activity follows until the user scrolls away, resumes at the bottom, and preserves the reader's position while scrolled up.
-- Byline, tagline, and activity-font adjustments were committed in `8faafaf` and integrated into the new header.
-- Native control tests and compilation do not replace a visual check of the launcher or in-game validation.
+## Launcher UI invariants
 
-## Recurring tooling issues
-
-- `gh auth status` can fail because an inactive saved account has expired even when `kingjoyeuse` is authenticated. Check `gh api user` instead. Do not delete unrelated credentials or ask for login when the active identity works.
-- Sandbox access to GitHub credentials and HTTPS can fail. Use the normal escalation mechanism for authorized operations; do not conclude credentials are invalid from sandbox access failures.
-- A separately launched Codex app-server can read saved settings but cannot update this active chat: settings updates report `thread not found`, and resume reports `already has an active writer`. Do not repeatedly retry that route or edit Codex databases/configuration as a workaround.
-- A missing `go` command is a setup issue handled by `tools/setup-go.ps1`, not a reason to abandon implementation.
+- Upper-right header controls stay in order: gear (Advanced settings), Stop, Start, with runtime status directly below.
+- Dependencies sit inside the outlined status panel (with autoexec status beneath the dependency line), followed by the five binding buttons without a "Quick binds" heading.
+- Below bindings: left column holds Game executable, Game / mod output folder, and Microphone with equal-width folder/refresh icon buttons; right column holds the always-visible voice-model picker with descriptions. The game is launched separately.
+- The model picker preserves custom saved values, `auto` resolution display without leaking display labels into config, keyboard navigation, and disabled state while recognition is running.
+- Activity stays at the bottom, follows new entries while at the bottom, preserves scroll/selection when the user scrolls up, and resumes following on return to the bottom.
